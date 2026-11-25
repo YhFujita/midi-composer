@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { BookOpen, Music, Columns2, Rows2, Music2, Loader2, Mic2 } from 'lucide-react';
+import { BookOpen, Music, Columns2, Rows2, Music2, Loader2, Mic2, Sliders } from 'lucide-react';
 import { soundFontManager, SoundFontState } from '../../core/audio/soundFontManager';
 
 export type LayoutOrientation = 'horizontal' | 'vertical';
@@ -8,6 +8,7 @@ interface HeaderProps {
   onOpenGuide: () => void;
   onOpenSoundFontModal: () => void;
   onOpenVocalModal?: () => void;
+  onOpenAudioMixerModal?: () => void;
   layoutOrientation: LayoutOrientation;
   onChangeLayout: (layout: LayoutOrientation) => void;
 }
@@ -16,6 +17,7 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenGuide,
   onOpenSoundFontModal,
   onOpenVocalModal,
+  onOpenAudioMixerModal,
   layoutOrientation,
   onChangeLayout,
 }) => {
@@ -52,6 +54,19 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
 
       <div className="flex items-center space-x-1.5 sm:space-x-2">
+        {/* オーディオ合成ミキサーボタン */}
+        {onOpenAudioMixerModal && (
+          <button
+            type="button"
+            onClick={onOpenAudioMixerModal}
+            className="flex items-center space-x-1.5 px-2.5 py-0.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white rounded-md transition-all shadow-xs h-7 cursor-pointer"
+            title="複数トラックの音声ファイル（MP3/WAV等）とMML曲を波形でタイミング調整・合成"
+          >
+            <Sliders className="w-3.5 h-3.5" />
+            <span className="text-[11px]">音声合成ミキサー</span>
+          </button>
+        )}
+
         {/* ボカロ / 歌声合成設定ボタン */}
         {onOpenVocalModal && (
           <button
