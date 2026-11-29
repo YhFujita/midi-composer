@@ -175,5 +175,6 @@ export function downloadBlob(blob: Blob, filename: string) {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  // 大容量WAV/MP3でもダウンロード開始前にURLが失効しないよう十分な猶予を確保
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }

@@ -228,7 +228,7 @@ export function calculateTotalDuration(tracks: MixerTrack[]): number {
 /**
  * ゲインノードに対して音量およびフェードイン・フェードアウトのエンベロープを適用する
  */
-function applyTrackEnvelope(
+export function applyTrackEnvelope(
   gainParam: AudioParam,
   trackVolume: number,
   clipStartInCtx: number,
@@ -249,8 +249,9 @@ function applyTrackEnvelope(
   const fadeOutStart = fullClipEnd - safeFadeOut;
 
   // 再生開始時点でのゲイン値を計算してセット
+  // t === fullClipStart のときはクリップ先頭なので有効範囲に含める（safeFadeIn === 0 なら clampedVol）
   const calcGainAt = (t: number): number => {
-    if (t <= fullClipStart || t >= fullClipEnd) return 0;
+    if (t < fullClipStart || t >= fullClipEnd) return 0;
     let factor = 1;
     if (safeFadeIn > 0 && t < fadeInEnd) {
       factor = Math.min(factor, (t - fullClipStart) / safeFadeIn);
@@ -269,7 +270,7 @@ function applyTrackEnvelope(
   }
 
   if (safeFadeOut > 0 && fullClipEnd > clipStartInCtx) {
-    if (fadeOutStart > clipStartInCtx) {
+    if (fadeOutStart > clipStartInCtx && fadeOutStart > fadeInEnd) {
       gainParam.setValueAtTime(clampedVol, fadeOutStart);
     }
     gainParam.linearRampToValueAtTime(0, fullClipEnd);
@@ -432,7 +433,7 @@ export async function encodeAudioBufferToMp3(
   }
 
   if (onProgress) onProgress(100);
-  return new Blob(mp3Chunks as BlobPart[], { type: 'audio/mp3' });
+  return new Blob(mp3Chunks as BlobPart[], { type: 'audio/mpeg' });
 }
 
 /**
