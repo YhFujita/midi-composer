@@ -1,6 +1,45 @@
 import { Mp3Encoder } from '@breezystack/lamejs';
 
 /**
+ * フェードイン・フェードアウトの湾曲線タイプ
+ * - linear: 直線（均等変化）
+ * - exponential: 下に凸（指数：ゆっくり立ち上がる／急激に落ちて余韻を残す）
+ * - logarithmic: 上に凸（対数：素早く立ち上がる／音量を保ち終盤でスッと消える）
+ * - sCurve: S字（始まりも終わりも滑らか）
+ */
+export type FadeCurveType = 'linear' | 'exponential' | 'logarithmic' | 'sCurve';
+
+export const FADE_CURVE_OPTIONS: { value: FadeCurveType; label: string; shortLabel: string }[] = [
+  { value: 'linear', label: '直線', shortLabel: '直線' },
+  { value: 'exponential', label: '下に凸 (指数)', shortLabel: '下に凸' },
+  { value: 'logarithmic', label: '上に凸 (対数)', shortLabel: '上に凸' },
+  { value: 'sCurve', label: 'S字 (滑らか)', shortLabel: 'S字' },
+];
+
+export const DEFAULT_FADE_CURVE_STRENGTH = 2.5;
+
+/**
+ * 全体（マスター）のフェードイン・フェードアウト設定
+ */
+export interface MasterFadeSettings {
+  fadeInSec: number;
+  fadeInCurve: FadeCurveType;
+  fadeInCurveStrength: number;
+  fadeOutSec: number;
+  fadeOutCurve: FadeCurveType;
+  fadeOutCurveStrength: number;
+}
+
+export const DEFAULT_MASTER_FADE: MasterFadeSettings = {
+  fadeInSec: 0,
+  fadeInCurve: 'linear',
+  fadeInCurveStrength: DEFAULT_FADE_CURVE_STRENGTH,
+  fadeOutSec: 0,
+  fadeOutCurve: 'linear',
+  fadeOutCurveStrength: DEFAULT_FADE_CURVE_STRENGTH,
+};
+
+/**
  * オーディオミキサー上の1トラックを表すデータモデル
  */
 export interface MixerTrack {
@@ -24,8 +63,16 @@ export interface MixerTrack {
   pan: number;
   /** フェードイン時間 (秒) */
   fadeInSec: number;
+  /** フェードイン湾曲線タイプ */
+  fadeInCurve: FadeCurveType;
+  /** フェードイン湾曲強度 (1.2 〜 5.0, デフォルト 2.5) */
+  fadeInCurveStrength: number;
   /** フェードアウト時間 (秒) */
   fadeOutSec: number;
+  /** フェードアウト湾曲線タイプ */
+  fadeOutCurve: FadeCurveType;
+  /** フェードアウト湾曲強度 (1.2 〜 5.0, デフォルト 2.5) */
+  fadeOutCurveStrength: number;
   muted: boolean;
   solo: boolean;
   /** トラック識別用のテーマカラー */
@@ -188,7 +235,11 @@ export function createMixerTrackFromBuffer(
     volume: 1.0,
     pan: 0,
     fadeInSec: 0,
+    fadeInCurve: 'linear',
+    fadeInCurveStrength: DEFAULT_FADE_CURVE_STRENGTH,
     fadeOutSec: 0,
+    fadeOutCurve: 'linear',
+    fadeOutCurveStrength: DEFAULT_FADE_CURVE_STRENGTH,
     muted: false,
     solo: false,
     color: TRACK_COLORS[colorIndex % TRACK_COLORS.length],
@@ -226,7 +277,82 @@ export function calculateTotalDuration(tracks: MixerTrack[]): number {
 }
 
 /**
- * ゲインノードに対して音量およびフェードイン・フェードアウトのエンベロープを適用する
+ * フェード進行率 (0.0 〜 1.0) に対する音量倍率 (0.0 〜 1.0) を湾曲線に従って算出する
+ */
+export function evaluateFadeGain(
+  progress: number,
+  direction: 'in' | 'out',
+  curve: FadeCurveType = 'linear',
+  strength = DEFAULT_FADE_CURVE_STRENGTH
+): number {
+  const p = Math.max(0, Math.min(1, progress));
+  const k = Math.max(1.0, Math.min(6.0, strength));
+
+  switch (curve) {
+    case 'exponential':
+      // 下に凸（指数）: FadeInはゆっくり立ち上がり、FadeOutは急激に落ちて余韻を残す
+      return direction === 'in' ? Math.pow(p, k) : Math.pow(1 - p, k);
+    case 'logarithmic':
+      // 上に凸（対数）: FadeInは素早く立ち上がり、FadeOutは音量を保ちつつ終盤でスッと消える
+      return direction === 'in' ? 1 - Math.pow(1 - p, k) : 1 - Math.pow(p, k);
+    case 'sCurve': {
+      // S字: 始端と終端の両方が滑らかに変化する
+      const s = p < 0.5 ? 0.5 * Math.pow(2 * p, k) : 1 - 0.5 * Math.pow(2 * (1 - p), k);
+      return direction === 'in' ? s : 1 - s;
+    }
+    case 'linear':
+    default:
+      return direction === 'in' ? p : 1 - p;
+  }
+}
+
+/**
+ * AudioParam.setValueCurveAtTime 用のカーブ配列を生成する
+ */
+export function buildFadeCurveArray(
+  targetVolume: number,
+  direction: 'in' | 'out',
+  curve: FadeCurveType,
+  strength = DEFAULT_FADE_CURVE_STRENGTH,
+  startProgress = 0,
+  endProgress = 1,
+  steps = 64
+): Float32Array {
+  const count = Math.max(2, steps);
+  const values = new Float32Array(count);
+  const vol = Math.max(0, targetVolume);
+  const sp = Math.max(0, Math.min(1, startProgress));
+  const ep = Math.max(sp, Math.min(1, endProgress));
+
+  for (let i = 0; i < count; i++) {
+    const ratio = i / (count - 1);
+    const p = sp + (ep - sp) * ratio;
+    values[i] = vol * evaluateFadeGain(p, direction, curve, strength);
+  }
+  return values;
+}
+
+/**
+ * クリップ長に対してフェードイン・フェードアウト時間が破綻しないよう安全にクランプする
+ */
+export function getSafeFadeDurations(
+  fadeInSec: number,
+  fadeOutSec: number,
+  clipDurationSec: number
+): { safeFadeIn: number; safeFadeOut: number } {
+  let safeFadeIn = Math.max(0, Math.min(fadeInSec, clipDurationSec));
+  let safeFadeOut = Math.max(0, Math.min(fadeOutSec, clipDurationSec));
+  const sum = safeFadeIn + safeFadeOut;
+  if (sum > clipDurationSec && sum > 0) {
+    const scale = clipDurationSec / sum;
+    safeFadeIn *= scale;
+    safeFadeOut *= scale;
+  }
+  return { safeFadeIn, safeFadeOut };
+}
+
+/**
+ * ゲインノードに対して音量およびフェードイン・フェードアウトの湾曲線エンベロープを適用する
  */
 export function applyTrackEnvelope(
   gainParam: AudioParam,
@@ -235,45 +361,113 @@ export function applyTrackEnvelope(
   clipDurationSec: number,
   fadeInSec: number,
   fadeOutSec: number,
-  playbackOffsetInsideClip = 0
+  playbackOffsetInsideClip = 0,
+  fadeInCurve: FadeCurveType = 'linear',
+  fadeOutCurve: FadeCurveType = 'linear',
+  fadeInStrength = DEFAULT_FADE_CURVE_STRENGTH,
+  fadeOutStrength = DEFAULT_FADE_CURVE_STRENGTH
 ) {
   const clampedVol = Math.max(0, trackVolume);
   const fullClipStart = clipStartInCtx - playbackOffsetInsideClip;
   const fullClipEnd = fullClipStart + clipDurationSec;
 
-  // フェード時間がクリップ長を超えないよう安全に補正
-  const safeFadeIn = Math.max(0, Math.min(fadeInSec, clipDurationSec * 0.5));
-  const safeFadeOut = Math.max(0, Math.min(fadeOutSec, clipDurationSec * 0.5));
+  // フェード時間の合計がクリップ長を超えないよう安全に補正
+  const { safeFadeIn, safeFadeOut } = getSafeFadeDurations(fadeInSec, fadeOutSec, clipDurationSec);
 
   const fadeInEnd = fullClipStart + safeFadeIn;
   const fadeOutStart = fullClipEnd - safeFadeOut;
 
-  // 再生開始時点でのゲイン値を計算してセット
-  // t === fullClipStart のときはクリップ先頭なので有効範囲に含める（safeFadeIn === 0 なら clampedVol）
+  // 指定時刻 t での理論ゲイン値を計算
   const calcGainAt = (t: number): number => {
     if (t < fullClipStart || t >= fullClipEnd) return 0;
     let factor = 1;
     if (safeFadeIn > 0 && t < fadeInEnd) {
-      factor = Math.min(factor, (t - fullClipStart) / safeFadeIn);
+      const p = (t - fullClipStart) / safeFadeIn;
+      factor = Math.min(factor, evaluateFadeGain(p, 'in', fadeInCurve, fadeInStrength));
     }
     if (safeFadeOut > 0 && t > fadeOutStart) {
-      factor = Math.min(factor, (fullClipEnd - t) / safeFadeOut);
+      const p = (t - fadeOutStart) / safeFadeOut;
+      factor = Math.min(factor, evaluateFadeGain(p, 'out', fadeOutCurve, fadeOutStrength));
     }
     return clampedVol * Math.max(0, Math.min(1, factor));
   };
 
-  const initialGain = calcGainAt(clipStartInCtx);
-  gainParam.setValueAtTime(initialGain, clipStartInCtx);
+  const canUseCurve = typeof gainParam.setValueCurveAtTime === 'function';
+  const hasFadeIn = safeFadeIn > 0 && clipStartInCtx < fadeInEnd;
+  const hasFadeOut = safeFadeOut > 0 && fullClipEnd > clipStartInCtx;
+  const useInCurve = hasFadeIn && fadeInCurve !== 'linear' && canUseCurve;
+  const useOutCurve = hasFadeOut && fadeOutCurve !== 'linear' && canUseCurve;
 
-  if (safeFadeIn > 0 && clipStartInCtx < fadeInEnd) {
-    gainParam.linearRampToValueAtTime(clampedVol, fadeInEnd);
+  // ケース1: フェードイン区間から再生開始
+  if (hasFadeIn) {
+    if (useInCurve) {
+      const startProgress = Math.max(0, Math.min(1, (clipStartInCtx - fullClipStart) / safeFadeIn));
+      // 後続フェードアウトと開始/終了時刻が衝突しないよう微小マージンを確保
+      const effectiveInEnd =
+        hasFadeOut && fadeOutStart <= fadeInEnd + 0.001
+          ? Math.max(clipStartInCtx + 0.001, fadeInEnd - 0.0005)
+          : fadeInEnd;
+      const dur = Math.max(0.001, effectiveInEnd - clipStartInCtx);
+      const curveArr = buildFadeCurveArray(
+        clampedVol,
+        'in',
+        fadeInCurve,
+        fadeInStrength,
+        startProgress,
+        1,
+        64
+      );
+      gainParam.setValueCurveAtTime(curveArr, clipStartInCtx, dur);
+    } else {
+      gainParam.setValueAtTime(calcGainAt(clipStartInCtx), clipStartInCtx);
+      gainParam.linearRampToValueAtTime(clampedVol, fadeInEnd);
+    }
+  } else if (hasFadeOut && clipStartInCtx >= fadeOutStart) {
+    // ケース2: すでにフェードアウト区間途中から再生開始
+    if (useOutCurve) {
+      const startProgress = Math.max(0, Math.min(1, (clipStartInCtx - fadeOutStart) / safeFadeOut));
+      const dur = Math.max(0.001, fullClipEnd - clipStartInCtx);
+      const curveArr = buildFadeCurveArray(
+        clampedVol,
+        'out',
+        fadeOutCurve,
+        fadeOutStrength,
+        startProgress,
+        1,
+        64
+      );
+      gainParam.setValueCurveAtTime(curveArr, clipStartInCtx, dur);
+      return;
+    } else {
+      gainParam.setValueAtTime(calcGainAt(clipStartInCtx), clipStartInCtx);
+      gainParam.linearRampToValueAtTime(0, fullClipEnd);
+      return;
+    }
+  } else {
+    // ケース3: 平坦区間から再生開始
+    gainParam.setValueAtTime(calcGainAt(clipStartInCtx), clipStartInCtx);
   }
 
-  if (safeFadeOut > 0 && fullClipEnd > clipStartInCtx) {
-    if (fadeOutStart > clipStartInCtx && fadeOutStart > fadeInEnd) {
-      gainParam.setValueAtTime(clampedVol, fadeOutStart);
+  // フェードアウト（再生開始位置より後から始まる場合）
+  if (hasFadeOut && clipStartInCtx < fadeOutStart) {
+    if (useOutCurve) {
+      const dur = Math.max(0.001, fullClipEnd - fadeOutStart);
+      const curveArr = buildFadeCurveArray(
+        clampedVol,
+        'out',
+        fadeOutCurve,
+        fadeOutStrength,
+        0,
+        1,
+        64
+      );
+      gainParam.setValueCurveAtTime(curveArr, fadeOutStart, dur);
+    } else {
+      if (fadeOutStart > clipStartInCtx && fadeOutStart > fadeInEnd) {
+        gainParam.setValueAtTime(clampedVol, fadeOutStart);
+      }
+      gainParam.linearRampToValueAtTime(0, fullClipEnd);
     }
-    gainParam.linearRampToValueAtTime(0, fullClipEnd);
   }
 }
 
@@ -282,6 +476,8 @@ export interface MixOfflineOptions {
   normalize?: boolean;
   /** 出力サンプリングレート (デフォルト 44100Hz) */
   sampleRate?: number;
+  /** 全体（マスター）フェード設定 */
+  masterFade?: MasterFadeSettings;
 }
 
 /**
@@ -291,7 +487,7 @@ export async function mixTracksOffline(
   tracks: MixerTrack[],
   options: MixOfflineOptions = {}
 ): Promise<AudioBuffer> {
-  const { normalize = true, sampleRate = 44100 } = options;
+  const { normalize = true, sampleRate = 44100, masterFade } = options;
 
   const audibleTracks = tracks.filter((t) => isTrackAudible(t, tracks));
   if (audibleTracks.length === 0) {
@@ -313,6 +509,27 @@ export async function mixTracksOffline(
 
   const offlineCtx = new OfflineAudioCtxClass(2, totalSamples, sampleRate);
 
+  // 全体マスターゲイン（全体フェードイン・フェードアウト適用）
+  const masterGain = offlineCtx.createGain();
+  if (masterFade && (masterFade.fadeInSec > 0 || masterFade.fadeOutSec > 0)) {
+    applyTrackEnvelope(
+      masterGain.gain,
+      1.0,
+      0,
+      totalDurationSec,
+      masterFade.fadeInSec,
+      masterFade.fadeOutSec,
+      0,
+      masterFade.fadeInCurve,
+      masterFade.fadeOutCurve,
+      masterFade.fadeInCurveStrength,
+      masterFade.fadeOutCurveStrength
+    );
+  } else {
+    masterGain.gain.setValueAtTime(1.0, 0);
+  }
+  masterGain.connect(offlineCtx.destination);
+
   for (const track of audibleTracks) {
     const clipDuration = getTrackClipDuration(track);
     const source = offlineCtx.createBufferSource();
@@ -326,7 +543,11 @@ export async function mixTracksOffline(
       clipDuration,
       track.fadeInSec,
       track.fadeOutSec,
-      0
+      0,
+      track.fadeInCurve,
+      track.fadeOutCurve,
+      track.fadeInCurveStrength,
+      track.fadeOutCurveStrength
     );
 
     source.connect(gainNode);
@@ -335,9 +556,9 @@ export async function mixTracksOffline(
       const panner = offlineCtx.createStereoPanner();
       panner.pan.setValueAtTime(Math.max(-1, Math.min(1, track.pan)), 0);
       gainNode.connect(panner);
-      panner.connect(offlineCtx.destination);
+      panner.connect(masterGain);
     } else {
-      gainNode.connect(offlineCtx.destination);
+      gainNode.connect(masterGain);
     }
 
     source.start(track.offsetSec, track.trimStartSec, clipDuration);
@@ -506,6 +727,7 @@ export interface MixerPlayerCallbacks {
 export class AudioMixerPlayer {
   private audioCtx: AudioContext | null = null;
   private activeNodes: ActiveTrackNode[] = [];
+  private masterGainNode: GainNode | null = null;
   private isPlayingState = false;
   private playStartedCtxTime = 0;
   private playStartOffsetSec = 0;
@@ -542,9 +764,9 @@ export class AudioMixerPlayer {
   }
 
   /**
-   * 指定秒数から全トラックを同期再生する
+   * 指定秒数から全トラックを同期再生する（全体フェード対応）
    */
-  public play(tracks: MixerTrack[], startAtSec = 0) {
+  public play(tracks: MixerTrack[], startAtSec = 0, masterFade?: MasterFadeSettings) {
     this.stopInternal(false);
 
     const totalDur = calculateTotalDuration(tracks);
@@ -561,6 +783,28 @@ export class AudioMixerPlayer {
     this.playStartOffsetSec = safeStart;
     this.totalDurationSec = totalDur;
     this.isPlayingState = true;
+
+    // 全体マスターゲインノードを作成し、全体フェードエンベロープを適用
+    const masterGain = ctx.createGain();
+    if (masterFade && (masterFade.fadeInSec > 0 || masterFade.fadeOutSec > 0)) {
+      applyTrackEnvelope(
+        masterGain.gain,
+        1.0,
+        now,
+        totalDur,
+        masterFade.fadeInSec,
+        masterFade.fadeOutSec,
+        safeStart,
+        masterFade.fadeInCurve,
+        masterFade.fadeOutCurve,
+        masterFade.fadeInCurveStrength,
+        masterFade.fadeOutCurveStrength
+      );
+    } else {
+      masterGain.gain.setValueAtTime(1.0, now);
+    }
+    masterGain.connect(ctx.destination);
+    this.masterGainNode = masterGain;
 
     for (const track of tracks) {
       const clipDur = getTrackClipDuration(track);
@@ -584,9 +828,9 @@ export class AudioMixerPlayer {
         panner = ctx.createStereoPanner();
         panner.pan.setValueAtTime(Math.max(-1, Math.min(1, track.pan)), now);
         liveMuteGain.connect(panner);
-        panner.connect(ctx.destination);
+        panner.connect(masterGain);
       } else {
-        liveMuteGain.connect(ctx.destination);
+        liveMuteGain.connect(masterGain);
       }
 
       if (safeStart <= track.offsetSec) {
@@ -599,7 +843,11 @@ export class AudioMixerPlayer {
           clipDur,
           track.fadeInSec,
           track.fadeOutSec,
-          0
+          0,
+          track.fadeInCurve,
+          track.fadeOutCurve,
+          track.fadeInCurveStrength,
+          track.fadeOutCurveStrength
         );
         source.start(when, track.trimStartSec, clipDur);
       } else {
@@ -613,7 +861,11 @@ export class AudioMixerPlayer {
           clipDur,
           track.fadeInSec,
           track.fadeOutSec,
-          alreadyElapsed
+          alreadyElapsed,
+          track.fadeInCurve,
+          track.fadeOutCurve,
+          track.fadeInCurveStrength,
+          track.fadeOutCurveStrength
         );
         source.start(now, track.trimStartSec + alreadyElapsed, remainingDur);
       }
@@ -700,6 +952,16 @@ export class AudioMixerPlayer {
       }
     }
     this.activeNodes = [];
+
+    if (this.masterGainNode) {
+      try {
+        this.masterGainNode.disconnect();
+      } catch {
+        // 無視
+      }
+      this.masterGainNode = null;
+    }
+
     this.isPlayingState = false;
 
     if (notifyEnded) {
@@ -714,6 +976,384 @@ export class AudioMixerPlayer {
       this.audioCtx = null;
     }
   }
+}
+
+/**
+ * ブラウザ環境およびテスト環境の両方で AudioBuffer を安全に生成するヘルパー
+ */
+export function createAudioBufferCompat(
+  numberOfChannels: number,
+  length: number,
+  sampleRate: number
+): AudioBuffer {
+  const safeChannels = Math.max(1, numberOfChannels);
+  const safeLength = Math.max(1, Math.floor(length));
+  const safeRate = Math.max(8000, sampleRate);
+
+  if (typeof AudioBuffer === 'function') {
+    try {
+      return new AudioBuffer({
+        numberOfChannels: safeChannels,
+        length: safeLength,
+        sampleRate: safeRate,
+      });
+    } catch {
+      // 古いブラウザやモック環境ではフォールバック
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    const OfflineCtx =
+      window.OfflineAudioContext ||
+      (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+        .webkitOfflineAudioContext;
+    if (typeof OfflineCtx === 'function') {
+      try {
+        const tmpCtx = new OfflineCtx(safeChannels, 1, safeRate);
+        return tmpCtx.createBuffer(safeChannels, safeLength, safeRate);
+      } catch {
+        // フォールバックへ
+      }
+    }
+  }
+
+  const channelArrays: Float32Array[] = [];
+  for (let ch = 0; ch < safeChannels; ch++) {
+    channelArrays.push(new Float32Array(safeLength));
+  }
+
+  return {
+    sampleRate: safeRate,
+    length: safeLength,
+    duration: safeLength / safeRate,
+    numberOfChannels: safeChannels,
+    getChannelData: (ch: number) => channelArrays[ch],
+    copyFromChannel: (dest: Float32Array, ch: number, startInChannel = 0) => {
+      dest.set(channelArrays[ch].subarray(startInChannel, startInChannel + dest.length));
+    },
+    copyToChannel: (src: Float32Array, ch: number, startInChannel = 0) => {
+      channelArrays[ch].set(src, startInChannel);
+    },
+  } as unknown as AudioBuffer;
+}
+
+/**
+ * トラックの指定タイムライン範囲 [rangeStartSec, rangeEndSec] の音量を倍率変更する
+ * gainMultiplier = 0 で無音カット、1.5 で +50% 音量アップ、2.0 で 2倍音量アップ
+ * 境界のクリックノイズを防ぐため微小ランプ(デフォルト8ms)を適用する
+ */
+export function adjustTrackRangeGain(
+  track: MixerTrack,
+  rangeStartSec: number,
+  rangeEndSec: number,
+  gainMultiplier: number,
+  rampSec = 0.008
+): MixerTrack {
+  const rStart = Math.max(0, Math.min(rangeStartSec, rangeEndSec));
+  const rEnd = Math.max(rStart, Math.max(rangeStartSec, rangeEndSec));
+  if (rEnd - rStart < 0.005) return track;
+
+  const clipDur = getTrackClipDuration(track);
+  const trackStart = track.offsetSec;
+  const trackEnd = track.offsetSec + clipDur;
+
+  const ovStart = Math.max(trackStart, rStart);
+  const ovEnd = Math.min(trackEnd, rEnd);
+  if (ovEnd - ovStart < 0.001) return track;
+
+  const srcBuf = track.buffer;
+  const sampleRate = srcBuf.sampleRate;
+  const numChannels = srcBuf.numberOfChannels;
+  const totalFrames = srcBuf.length;
+
+  const bufStartSec = track.trimStartSec + (ovStart - trackStart);
+  const bufEndSec = track.trimStartSec + (ovEnd - trackStart);
+  const startSample = Math.max(0, Math.min(totalFrames, Math.floor(bufStartSec * sampleRate)));
+  const endSample = Math.max(startSample, Math.min(totalFrames, Math.ceil(bufEndSec * sampleRate)));
+  const rangeSamples = endSample - startSample;
+  if (rangeSamples <= 0) return track;
+
+  const safeGain = Math.max(0, Math.min(5.0, gainMultiplier));
+  const rampSamples = Math.min(
+    Math.floor(Math.max(0, rampSec) * sampleRate),
+    Math.floor(rangeSamples / 4)
+  );
+
+  const newBuf = createAudioBufferCompat(numChannels, totalFrames, sampleRate);
+  for (let ch = 0; ch < numChannels; ch++) {
+    const src = srcBuf.getChannelData(ch);
+    const dst = newBuf.getChannelData(ch);
+    dst.set(src);
+
+    for (let i = startSample; i < endSample; i++) {
+      let factor = safeGain;
+      const distFromStart = i - startSample;
+      const distFromEnd = endSample - 1 - i;
+
+      if (rampSamples > 0 && distFromStart < rampSamples) {
+        const t = distFromStart / rampSamples;
+        factor = 1 + (safeGain - 1) * t;
+      } else if (rampSamples > 0 && distFromEnd < rampSamples) {
+        const t = distFromEnd / rampSamples;
+        factor = 1 + (safeGain - 1) * t;
+      }
+
+      dst[i] = src[i] * factor;
+    }
+  }
+
+  return {
+    ...track,
+    buffer: newBuf,
+    peaks: extractWaveformPeaks(newBuf),
+  };
+}
+
+/**
+ * トラックの指定タイムライン範囲 [rangeStartSec, rangeEndSec] を無音（消音カット）にする
+ */
+export function silenceTrackRange(
+  track: MixerTrack,
+  rangeStartSec: number,
+  rangeEndSec: number
+): MixerTrack {
+  return adjustTrackRangeGain(track, rangeStartSec, rangeEndSec, 0);
+}
+
+/**
+ * トラックの指定タイムライン範囲 [rangeStartSec, rangeEndSec] を削除し、後続の音声を前に詰める（リップルカット）
+ * トラック全体が削除された場合は null を返す
+ */
+export function cutAndRippleTrackRange(
+  track: MixerTrack,
+  rangeStartSec: number,
+  rangeEndSec: number,
+  crossfadeSec = 0.008
+): MixerTrack | null {
+  const rStart = Math.max(0, Math.min(rangeStartSec, rangeEndSec));
+  const rEnd = Math.max(rStart, Math.max(rangeStartSec, rangeEndSec));
+  const cutDur = rEnd - rStart;
+  if (cutDur < 0.005) return track;
+
+  const clipDur = getTrackClipDuration(track);
+  const trackStart = track.offsetSec;
+  const trackEnd = track.offsetSec + clipDur;
+
+  // 選択範囲がトラック終了より後ろ: 変化なし
+  if (rStart >= trackEnd) {
+    return track;
+  }
+
+  // 選択範囲がトラック開始より前: カット幅だけ前に詰める
+  if (rEnd <= trackStart) {
+    return {
+      ...track,
+      offsetSec: Math.max(0, Math.round((track.offsetSec - cutDur) * 1000) / 1000),
+    };
+  }
+
+  // トラック全体が選択範囲に含まれる: トラック削除
+  if (rStart <= trackStart && rEnd >= trackEnd) {
+    return null;
+  }
+
+  // 先頭部分のみ選択範囲に重なる: 先頭をトリミングして開始位置を rStart に詰める
+  if (rStart <= trackStart && rEnd < trackEnd) {
+    const removedFront = rEnd - trackStart;
+    const nextTrimStart = track.trimStartSec + removedFront;
+    const nextClipDur = track.trimEndSec - nextTrimStart;
+    if (nextClipDur < 0.05) return null;
+    const { safeFadeIn, safeFadeOut } = getSafeFadeDurations(
+      track.fadeInSec,
+      track.fadeOutSec,
+      nextClipDur
+    );
+    return {
+      ...track,
+      offsetSec: Math.max(0, Math.round(rStart * 1000) / 1000),
+      trimStartSec: Math.round(nextTrimStart * 1000) / 1000,
+      fadeInSec: Math.round(safeFadeIn * 100) / 100,
+      fadeOutSec: Math.round(safeFadeOut * 100) / 100,
+    };
+  }
+
+  // 末尾部分のみ選択範囲に重なる: 末尾をトリミング
+  if (rStart > trackStart && rEnd >= trackEnd) {
+    const removedBack = trackEnd - rStart;
+    const nextTrimEnd = track.trimEndSec - removedBack;
+    const nextClipDur = nextTrimEnd - track.trimStartSec;
+    if (nextClipDur < 0.05) return null;
+    const { safeFadeIn, safeFadeOut } = getSafeFadeDurations(
+      track.fadeInSec,
+      track.fadeOutSec,
+      nextClipDur
+    );
+    return {
+      ...track,
+      trimEndSec: Math.round(nextTrimEnd * 1000) / 1000,
+      fadeInSec: Math.round(safeFadeIn * 100) / 100,
+      fadeOutSec: Math.round(safeFadeOut * 100) / 100,
+    };
+  }
+
+  // クリップの中間部分をくり抜いて前後を連結
+  const srcBuf = track.buffer;
+  const sampleRate = srcBuf.sampleRate;
+  const numChannels = srcBuf.numberOfChannels;
+
+  const clipStartSample = Math.max(0, Math.floor(track.trimStartSec * sampleRate));
+  const clipEndSample = Math.min(srcBuf.length, Math.ceil(track.trimEndSec * sampleRate));
+  const cutStartSample = Math.max(
+    clipStartSample,
+    Math.min(clipEndSample, Math.floor((track.trimStartSec + (rStart - trackStart)) * sampleRate))
+  );
+  const cutEndSample = Math.max(
+    cutStartSample,
+    Math.min(clipEndSample, Math.ceil((track.trimStartSec + (rEnd - trackStart)) * sampleRate))
+  );
+
+  const beforeLen = Math.max(0, cutStartSample - clipStartSample);
+  const afterLen = Math.max(0, clipEndSample - cutEndSample);
+  const newLen = beforeLen + afterLen;
+  if (newLen / sampleRate < 0.05) return null;
+
+  const newBuf = createAudioBufferCompat(numChannels, newLen, sampleRate);
+  const xfSamples = Math.min(
+    Math.floor(Math.max(0, crossfadeSec) * sampleRate),
+    Math.floor(beforeLen / 2),
+    Math.floor(afterLen / 2)
+  );
+
+  for (let ch = 0; ch < numChannels; ch++) {
+    const src = srcBuf.getChannelData(ch);
+    const dst = newBuf.getChannelData(ch);
+
+    if (beforeLen > 0) {
+      dst.set(src.subarray(clipStartSample, cutStartSample), 0);
+    }
+    if (afterLen > 0) {
+      dst.set(src.subarray(cutEndSample, clipEndSample), beforeLen);
+    }
+
+    // 接合点のクリックノイズを抑える微小フェードランプ
+    if (xfSamples > 0) {
+      for (let i = 0; i < xfSamples; i++) {
+        const fadeOutFactor = 1 - i / xfSamples;
+        const fadeInFactor = i / xfSamples;
+        dst[beforeLen - xfSamples + i] *= fadeOutFactor;
+        dst[beforeLen + i] *= fadeInFactor;
+      }
+    }
+  }
+
+  const newDur = newBuf.duration;
+  const { safeFadeIn, safeFadeOut } = getSafeFadeDurations(
+    track.fadeInSec,
+    track.fadeOutSec,
+    newDur
+  );
+
+  return {
+    ...track,
+    buffer: newBuf,
+    peaks: extractWaveformPeaks(newBuf),
+    duration: newDur,
+    trimStartSec: 0,
+    trimEndSec: newDur,
+    fadeInSec: Math.round(safeFadeIn * 100) / 100,
+    fadeOutSec: Math.round(safeFadeOut * 100) / 100,
+  };
+}
+
+/**
+ * 分割後のトラック名につける番号サフィックスを綺麗に整形するためのベース名抽出
+ */
+function stripSplitSuffix(name: string): string {
+  return name.replace(/\s*\(\d+\)$/, '').trim() || name;
+}
+
+/**
+ * トラックを指定タイムライン時刻 (splitTimeSec) で前後2つの独立トラックに分割する
+ * 分割位置がクリップ内部にない場合は null を返す
+ */
+export function splitTrackAtTime(
+  track: MixerTrack,
+  splitTimeSec: number
+): [MixerTrack, MixerTrack] | null {
+  const clipDur = getTrackClipDuration(track);
+  const localSplit = splitTimeSec - track.offsetSec;
+  const minPieceSec = 0.05;
+
+  if (localSplit < minPieceSec || clipDur - localSplit < minPieceSec) {
+    return null;
+  }
+
+  const sourceSplit = Math.round((track.trimStartSec + localSplit) * 1000) / 1000;
+  const firstDur = Math.max(minPieceSec, sourceSplit - track.trimStartSec);
+  const secondDur = Math.max(minPieceSec, track.trimEndSec - sourceSplit);
+  const baseName = stripSplitSuffix(track.name);
+
+  const firstTrack: MixerTrack = {
+    ...track,
+    id: createTrackId(),
+    name: `${baseName} (1)`,
+    trimEndSec: sourceSplit,
+    fadeInSec: Math.round(Math.min(track.fadeInSec, firstDur) * 100) / 100,
+    fadeOutSec: 0,
+  };
+
+  const secondTrack: MixerTrack = {
+    ...track,
+    id: createTrackId(),
+    name: `${baseName} (2)`,
+    offsetSec: Math.round(splitTimeSec * 1000) / 1000,
+    trimStartSec: sourceSplit,
+    fadeInSec: 0,
+    fadeOutSec: Math.round(Math.min(track.fadeOutSec, secondDur) * 100) / 100,
+  };
+
+  return [firstTrack, secondTrack];
+}
+
+/**
+ * トラックを指定タイムライン範囲 [rangeStartSec, rangeEndSec] の境界で分割する（2〜3分割）
+ * 境界がいずれもクリップ内部に含まれない場合は null を返す
+ */
+export function splitTrackByRange(
+  track: MixerTrack,
+  rangeStartSec: number,
+  rangeEndSec: number
+): MixerTrack[] | null {
+  const rStart = Math.max(0, Math.min(rangeStartSec, rangeEndSec));
+  const rEnd = Math.max(rStart, Math.max(rangeStartSec, rangeEndSec));
+  if (rEnd - rStart < 0.05) return null;
+
+  let pieces: MixerTrack[] = [track];
+  let didSplit = false;
+
+  // 始点境界で分割
+  const firstSplit = splitTrackAtTime(pieces[0], rStart);
+  if (firstSplit) {
+    pieces = [firstSplit[0], firstSplit[1]];
+    didSplit = true;
+  }
+
+  // 終点境界で末尾ピースを分割
+  const lastIdx = pieces.length - 1;
+  const secondSplit = splitTrackAtTime(pieces[lastIdx], rEnd);
+  if (secondSplit) {
+    pieces = [...pieces.slice(0, lastIdx), secondSplit[0], secondSplit[1]];
+    didSplit = true;
+  }
+
+  if (!didSplit) return null;
+
+  // 連番を綺麗に振り直す
+  const baseName = stripSplitSuffix(track.name);
+  return pieces.map((p, idx) => ({
+    ...p,
+    name: `${baseName} (${idx + 1})`,
+  }));
 }
 
 /**

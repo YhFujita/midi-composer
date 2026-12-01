@@ -18,24 +18,46 @@ import {
   Trash2,
   Info,
   Maximize2,
+  Scissors,
+  Undo2,
+  MousePointer2,
+  Volume2,
+  VolumeX,
+  TrendingUp,
+  RotateCcw,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { ParsedScore } from '../../types/mml';
 import { audioEngine } from '../../core/audio/soundFontPlayer';
 import { downloadBlob } from '../../utils/fileSystem';
 import {
   MixerTrack,
+  MasterFadeSettings,
+  DEFAULT_MASTER_FADE,
   AudioMixerPlayer,
   decodeAudioFile,
   createMixerTrackFromBuffer,
   calculateTotalDuration,
   getTrackClipDuration,
+  getSafeFadeDurations,
   isTrackAudible,
   mixTracksOffline,
   encodeAudioBufferToMp3,
   encodeAudioBufferToWav,
+  adjustTrackRangeGain,
+  silenceTrackRange,
+  cutAndRippleTrackRange,
+  splitTrackAtTime,
+  splitTrackByRange,
   formatTimeSec,
 } from '../../core/audio/audioMixer';
-import { WaveformTrackRow } from './WaveformTrackRow';
+import {
+  WaveformTrackRow,
+  TimeRangeSelection,
+  TimelineToolMode,
+} from './WaveformTrackRow';
+import { FadeCurveControl, buildFadeSvgPaths } from './FadeCurveControl';
 
 interface AudioMixerModalProps {
   isOpen: boolean;
@@ -44,8 +66,17 @@ interface AudioMixerModalProps {
   currentFilename: string;
 }
 
+interface MixerHistorySnapshot {
+  tracks: MixerTrack[];
+  masterFade: MasterFadeSettings;
+}
+
+type RangeTargetScope = 'selected' | 'all';
+
+const MAX_UNDO_STEPS = 20;
+
 /**
- * 複数トラック音声合成・波形タイミング調整用 簡易ミキサーモーダル
+ * 複数トラック音声合成・波形タイミング調整用 ミキサーモーダル
  * モーダルUI設計規約(.agents/rules/ui-modal-design.md)準拠:
  * 完全不透明な白地背景(#ffffff / opacity: 1)および backdrop-blur 禁止を徹底
  */
@@ -56,7 +87,21 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
   currentFilename,
 }) => {
   const [tracks, setTracks] = useState<MixerTrack[]>([]);
+  const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
   const colorCounterRef = useRef(0);
+
+  // 全体（マスター）フェード設定
+  const [masterFade, setMasterFade] = useState<MasterFadeSettings>({ ...DEFAULT_MASTER_FADE });
+  const [showMasterFadePanel, setShowMasterFadePanel] = useState(false);
+
+  // タイムラインツールモード & 範囲選択編集状態
+  const [toolMode, setToolMode] = useState<TimelineToolMode>('move');
+  const [selectionRange, setSelectionRange] = useState<TimeRangeSelection | null>(null);
+  const [rangeTargetScope, setRangeTargetScope] = useState<RangeTargetScope>('selected');
+  const [rangeGainPercent, setRangeGainPercent] = useState<number>(150);
+
+  // Undo 履歴スタック
+  const [undoStack, setUndoStack] = useState<MixerHistorySnapshot[]>([]);
 
   // 再生状態
   const playerRef = useRef<AudioMixerPlayer | null>(null);
@@ -80,6 +125,52 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // 選択中トラックを常に有効な状態に保つ
+  const selectedTrack = useMemo(() => {
+    if (tracks.length === 0) return null;
+    return tracks.find((t) => t.id === selectedTrackId) ?? tracks[0];
+  }, [tracks, selectedTrackId]);
+
+  useEffect(() => {
+    if (tracks.length === 0) {
+      if (selectedTrackId !== null) setSelectedTrackId(null);
+      return;
+    }
+    if (!selectedTrackId || !tracks.some((t) => t.id === selectedTrackId)) {
+      setSelectedTrackId(tracks[0].id);
+    }
+  }, [tracks, selectedTrackId]);
+
+  // Undo 履歴に現在状態を保存
+  const pushUndoSnapshot = useCallback(() => {
+    setUndoStack((prev) => {
+      const next = [...prev, { tracks, masterFade: { ...masterFade } }];
+      return next.length > MAX_UNDO_STEPS ? next.slice(next.length - MAX_UNDO_STEPS) : next;
+    });
+  }, [tracks, masterFade]);
+
+  // プレイヤー停止ヘルパー
+  const stopPlaybackIfPlaying = useCallback(() => {
+    if (isPlaying && playerRef.current) {
+      const cur = playerRef.current.getCurrentTimeSec();
+      playerRef.current.stop();
+      setCurrentTimeSec(cur);
+      setIsPlaying(false);
+    }
+  }, [isPlaying]);
+
+  // 元に戻す (Undo)
+  const handleUndo = useCallback(() => {
+    if (undoStack.length === 0) return;
+    stopPlaybackIfPlaying();
+    const last = undoStack[undoStack.length - 1];
+    setUndoStack((prev) => prev.slice(0, -1));
+    setTracks(last.tracks);
+    setMasterFade(last.masterFade);
+    setStatusMessage('直前の編集操作を元に戻しました。');
+    setErrorMessage(null);
+  }, [undoStack, stopPlaybackIfPlaying]);
 
   // プレイヤー初期化
   useEffect(() => {
@@ -109,11 +200,22 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
   const totalDurationSec = useMemo(() => calculateTotalDuration(tracks), [tracks]);
 
   // タイムラインの表示長さ (余白を含めて最低20秒)
-  const timelineViewSec = useMemo(() => Math.max(20, Math.ceil(totalDurationSec + 6)), [totalDurationSec]);
+  const timelineViewSec = useMemo(
+    () => Math.max(20, Math.ceil(totalDurationSec + 6)),
+    [totalDurationSec]
+  );
   const timelineWidthPx = useMemo(
     () => Math.max(640, Math.round(timelineViewSec * pixelsPerSec)),
     [timelineViewSec, pixelsPerSec]
   );
+
+  // 全体フェードの安全な長さ計算（ルーラー可視化用）
+  const safeMasterFades = useMemo(
+    () => getSafeFadeDurations(masterFade.fadeInSec, masterFade.fadeOutSec, totalDurationSec),
+    [masterFade.fadeInSec, masterFade.fadeOutSec, totalDurationSec]
+  );
+
+  const hasMasterFade = masterFade.fadeInSec > 0 || masterFade.fadeOutSec > 0;
 
   // ルーラーの目盛り間隔 (ズーム率に応じて 1秒 / 2秒 / 5秒 / 10秒 に自動調整)
   const rulerStepSec = useMemo(() => {
@@ -137,6 +239,15 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
       playerRef.current.updateLiveMix(tracks);
     }
   }, [tracks, isPlaying]);
+
+  // 全体フェード変更時に再生中なら停止して次回再生で正確に反映
+  const handleUpdateMasterFade = useCallback(
+    (patch: Partial<MasterFadeSettings>) => {
+      stopPlaybackIfPlaying();
+      setMasterFade((prev) => ({ ...prev, ...patch }));
+    },
+    [stopPlaybackIfPlaying]
+  );
 
   // 音声ファイル群を読み込んでトラック追加
   const handleAddAudioFiles = useCallback(async (fileList: FileList | File[]) => {
@@ -164,6 +275,7 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
 
     if (addedTracks.length > 0) {
       setTracks((prev) => [...prev, ...addedTracks]);
+      setSelectedTrackId(addedTracks[0].id);
       setStatusMessage(`${addedTracks.length} 件の音声ファイルをトラックに追加しました。`);
     }
     if (failedNames.length > 0) {
@@ -193,6 +305,7 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
       const colorIdx = colorCounterRef.current++;
       const mmlTrack = createMixerTrackFromBuffer(buffer, `${baseName} (MML)`, 'mml', colorIdx, 0);
       setTracks((prev) => [...prev, mmlTrack]);
+      setSelectedTrackId(mmlTrack.id);
       setStatusMessage(`現在のMML曲「${baseName}」をトラックとして取り込みました。`);
     } catch (err) {
       console.error('MMLトラック取り込みエラー:', err);
@@ -214,10 +327,10 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
       setIsPlaying(false);
     } else {
       const startAt = currentTimeSec >= totalDurationSec - 0.05 ? 0 : currentTimeSec;
-      playerRef.current.play(tracks, startAt);
+      playerRef.current.play(tracks, startAt, masterFade);
       setIsPlaying(true);
     }
-  }, [isPlaying, tracks, currentTimeSec, totalDurationSec]);
+  }, [isPlaying, tracks, currentTimeSec, totalDurationSec, masterFade]);
 
   const handleStop = useCallback(() => {
     playerRef.current?.stop();
@@ -230,32 +343,37 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
       const clamped = Math.max(0, Math.min(timelineViewSec, sec));
       setCurrentTimeSec(clamped);
       if (isPlaying && playerRef.current) {
-        playerRef.current.play(tracks, clamped);
+        playerRef.current.play(tracks, clamped, masterFade);
       }
     },
-    [isPlaying, tracks, timelineViewSec]
+    [isPlaying, tracks, timelineViewSec, masterFade]
   );
 
-  // スペースキーで再生/停止（モーダル表示中かつテキスト入力以外）
+  // キーボードショートカット（Space: 再生/停止、Ctrl+Z: 元に戻す）
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.code === 'Space') {
         e.preventDefault();
         handleTogglePlay();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        if (undoStack.length > 0) {
+          e.preventDefault();
+          handleUndo();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, handleTogglePlay]);
+  }, [isOpen, handleTogglePlay, handleUndo, undoStack.length]);
 
   // トラック操作
   const handleUpdateTrack = useCallback(
     (trackId: string, patch: Partial<MixerTrack>) => {
       setTracks((prev) => prev.map((t) => (t.id === trackId ? { ...t, ...patch } : t)));
-      // オフセット・トリム・フェードが変更され再生中なら再同期（少し重い操作なので再生中停止に留めるか即時再スケジュール）
+      // オフセット・トリム・フェード（カーブ含む）が変更され再生中なら停止して次回再生時に再スケジュール
       if (
         isPlaying &&
         playerRef.current &&
@@ -263,7 +381,11 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
           patch.trimStartSec !== undefined ||
           patch.trimEndSec !== undefined ||
           patch.fadeInSec !== undefined ||
-          patch.fadeOutSec !== undefined)
+          patch.fadeOutSec !== undefined ||
+          patch.fadeInCurve !== undefined ||
+          patch.fadeOutCurve !== undefined ||
+          patch.fadeInCurveStrength !== undefined ||
+          patch.fadeOutCurveStrength !== undefined)
       ) {
         const cur = playerRef.current.getCurrentTimeSec();
         playerRef.current.stop();
@@ -274,46 +396,285 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
     [isPlaying]
   );
 
-  const handleDuplicateTrack = useCallback((trackId: string) => {
-    setTracks((prev) => {
-      const src = prev.find((t) => t.id === trackId);
-      if (!src) return prev;
-      const colorIdx = colorCounterRef.current++;
-      const copy = createMixerTrackFromBuffer(
-        src.buffer,
-        `${src.name} (コピー)`,
-        src.sourceType,
-        colorIdx,
-        Math.round((src.offsetSec + getTrackClipDuration(src)) * 100) / 100
-      );
-      copy.trimStartSec = src.trimStartSec;
-      copy.trimEndSec = src.trimEndSec;
-      copy.volume = src.volume;
-      copy.pan = src.pan;
-      copy.fadeInSec = src.fadeInSec;
-      copy.fadeOutSec = src.fadeOutSec;
-      return [...prev, copy];
-    });
-  }, []);
+  const handleDuplicateTrack = useCallback(
+    (trackId: string) => {
+      pushUndoSnapshot();
+      setTracks((prev) => {
+        const src = prev.find((t) => t.id === trackId);
+        if (!src) return prev;
+        const colorIdx = colorCounterRef.current++;
+        const copy = createMixerTrackFromBuffer(
+          src.buffer,
+          `${src.name} (コピー)`,
+          src.sourceType,
+          colorIdx,
+          Math.round((src.offsetSec + getTrackClipDuration(src)) * 100) / 100
+        );
+        copy.trimStartSec = src.trimStartSec;
+        copy.trimEndSec = src.trimEndSec;
+        copy.volume = src.volume;
+        copy.pan = src.pan;
+        copy.fadeInSec = src.fadeInSec;
+        copy.fadeInCurve = src.fadeInCurve;
+        copy.fadeInCurveStrength = src.fadeInCurveStrength;
+        copy.fadeOutSec = src.fadeOutSec;
+        copy.fadeOutCurve = src.fadeOutCurve;
+        copy.fadeOutCurveStrength = src.fadeOutCurveStrength;
+        return [...prev, copy];
+      });
+    },
+    [pushUndoSnapshot]
+  );
 
   const handleDeleteTrack = useCallback(
     (trackId: string) => {
-      if (isPlaying) {
-        playerRef.current?.stop();
-        setIsPlaying(false);
-      }
+      pushUndoSnapshot();
+      stopPlaybackIfPlaying();
       setTracks((prev) => prev.filter((t) => t.id !== trackId));
     },
-    [isPlaying]
+    [pushUndoSnapshot, stopPlaybackIfPlaying]
   );
+
+  // 指定トラックを再生ヘッド位置で分割
+  const handleSplitTrackAtPlayhead = useCallback(
+    (trackId: string) => {
+      const target = tracks.find((t) => t.id === trackId);
+      if (!target) return;
+      const result = splitTrackAtTime(target, currentTimeSec);
+      if (!result) {
+        setErrorMessage(
+          `再生ヘッド (${formatTimeSec(currentTimeSec)}) がトラック「${target.name}」の途中にある状態で実行してください。`
+        );
+        return;
+      }
+
+      pushUndoSnapshot();
+      stopPlaybackIfPlaying();
+      setTracks((prev) => {
+        const idx = prev.findIndex((t) => t.id === trackId);
+        if (idx < 0) return prev;
+        return [...prev.slice(0, idx), result[0], result[1], ...prev.slice(idx + 1)];
+      });
+      setSelectedTrackId(result[1].id);
+      setErrorMessage(null);
+      setStatusMessage(
+        `トラック「${target.name}」を ${formatTimeSec(currentTimeSec)} の位置で2つに分割しました。`
+      );
+    },
+    [tracks, currentTimeSec, pushUndoSnapshot, stopPlaybackIfPlaying]
+  );
+
+  // 全トラックを再生ヘッド位置で一括分割
+  const handleSplitAllAtPlayhead = useCallback(() => {
+    let splitCount = 0;
+    const nextTracks: MixerTrack[] = [];
+
+    for (const track of tracks) {
+      const res = splitTrackAtTime(track, currentTimeSec);
+      if (res) {
+        nextTracks.push(res[0], res[1]);
+        splitCount++;
+      } else {
+        nextTracks.push(track);
+      }
+    }
+
+    if (splitCount === 0) {
+      setErrorMessage(
+        `再生ヘッド (${formatTimeSec(currentTimeSec)}) の位置で分割できるトラックがありません。赤い再生線をクリップの途中に移動してください。`
+      );
+      return;
+    }
+
+    pushUndoSnapshot();
+    stopPlaybackIfPlaying();
+    setTracks(nextTracks);
+    setErrorMessage(null);
+    setStatusMessage(
+      `${splitCount} 件のトラックを ${formatTimeSec(currentTimeSec)} の位置で分割しました。`
+    );
+  }, [tracks, currentTimeSec, pushUndoSnapshot, stopPlaybackIfPlaying]);
+
+  // 範囲編集の対象チェック
+  const isTrackTargetedByRange = useCallback(
+    (trackId: string) => {
+      if (rangeTargetScope === 'all') return true;
+      return selectedTrack?.id === trackId;
+    },
+    [rangeTargetScope, selectedTrack]
+  );
+
+  // 範囲の妥当性検証
+  const getValidSelectionRange = useCallback((): TimeRangeSelection | null => {
+    if (!selectionRange || selectionRange.endSec - selectionRange.startSec < 0.05) {
+      setErrorMessage(
+        '先に編集したい範囲（0.05秒以上）を指定してください。「範囲選択」モードでタイムライン上をドラッグするか、開始・終了秒を入力できます。'
+      );
+      return null;
+    }
+    return selectionRange;
+  }, [selectionRange]);
+
+  // 範囲編集①: 指定範囲の音量を変更（上げる・下げる）
+  const handleApplyRangeGain = useCallback(() => {
+    const range = getValidSelectionRange();
+    if (!range) return;
+
+    const multiplier = Math.max(0, Math.min(5, rangeGainPercent / 100));
+    let affected = 0;
+    const nextTracks = tracks.map((t) => {
+      if (!isTrackTargetedByRange(t.id)) return t;
+      const updated = adjustTrackRangeGain(t, range.startSec, range.endSec, multiplier);
+      if (updated !== t) affected++;
+      return updated;
+    });
+
+    if (affected === 0) {
+      setErrorMessage('指定した範囲と重なる音声クリップが対象トラックにありません。');
+      return;
+    }
+
+    pushUndoSnapshot();
+    stopPlaybackIfPlaying();
+    setTracks(nextTracks);
+    setErrorMessage(null);
+    setStatusMessage(
+      `${formatTimeSec(range.startSec)}〜${formatTimeSec(range.endSec)} の音量を ${rangeGainPercent}% に変更しました（${affected} トラック）。`
+    );
+  }, [
+    getValidSelectionRange,
+    rangeGainPercent,
+    tracks,
+    isTrackTargetedByRange,
+    pushUndoSnapshot,
+    stopPlaybackIfPlaying,
+  ]);
+
+  // 範囲編集②: 指定範囲を無音カット（消音・長さ維持）
+  const handleSilenceRange = useCallback(() => {
+    const range = getValidSelectionRange();
+    if (!range) return;
+
+    let affected = 0;
+    const nextTracks = tracks.map((t) => {
+      if (!isTrackTargetedByRange(t.id)) return t;
+      const updated = silenceTrackRange(t, range.startSec, range.endSec);
+      if (updated !== t) affected++;
+      return updated;
+    });
+
+    if (affected === 0) {
+      setErrorMessage('指定した範囲と重なる音声クリップが対象トラックにありません。');
+      return;
+    }
+
+    pushUndoSnapshot();
+    stopPlaybackIfPlaying();
+    setTracks(nextTracks);
+    setErrorMessage(null);
+    setStatusMessage(
+      `${formatTimeSec(range.startSec)}〜${formatTimeSec(range.endSec)} を無音カットしました（${affected} トラック）。`
+    );
+  }, [
+    getValidSelectionRange,
+    tracks,
+    isTrackTargetedByRange,
+    pushUndoSnapshot,
+    stopPlaybackIfPlaying,
+  ]);
+
+  // 範囲編集③: 指定範囲を削除して後ろを詰める（リップルカット）
+  const handleRippleCutRange = useCallback(() => {
+    const range = getValidSelectionRange();
+    if (!range) return;
+
+    let affected = 0;
+    const nextTracks: MixerTrack[] = [];
+
+    for (const t of tracks) {
+      if (!isTrackTargetedByRange(t.id)) {
+        nextTracks.push(t);
+        continue;
+      }
+      const updated = cutAndRippleTrackRange(t, range.startSec, range.endSec);
+      if (updated === null) {
+        affected++;
+      } else {
+        if (updated !== t) affected++;
+        nextTracks.push(updated);
+      }
+    }
+
+    if (affected === 0) {
+      setErrorMessage('指定した範囲でカット・詰め替えできる対象トラックがありません。');
+      return;
+    }
+
+    pushUndoSnapshot();
+    stopPlaybackIfPlaying();
+    setTracks(nextTracks);
+    setSelectionRange(null);
+    setErrorMessage(null);
+    setStatusMessage(
+      `${formatTimeSec(range.startSec)}〜${formatTimeSec(range.endSec)} を削除して後続を前に詰めました（${affected} トラック）。`
+    );
+  }, [
+    getValidSelectionRange,
+    tracks,
+    isTrackTargetedByRange,
+    pushUndoSnapshot,
+    stopPlaybackIfPlaying,
+  ]);
+
+  // 範囲編集④: 指定範囲の境界でトラックを分割（2〜3分割）
+  const handleSplitByRange = useCallback(() => {
+    const range = getValidSelectionRange();
+    if (!range) return;
+
+    let affected = 0;
+    const nextTracks: MixerTrack[] = [];
+
+    for (const t of tracks) {
+      if (!isTrackTargetedByRange(t.id)) {
+        nextTracks.push(t);
+        continue;
+      }
+      const pieces = splitTrackByRange(t, range.startSec, range.endSec);
+      if (pieces) {
+        nextTracks.push(...pieces);
+        affected++;
+      } else {
+        nextTracks.push(t);
+      }
+    }
+
+    if (affected === 0) {
+      setErrorMessage(
+        '指定した範囲の境界が対象トラックのクリップ内部にないため分割できませんでした。'
+      );
+      return;
+    }
+
+    pushUndoSnapshot();
+    stopPlaybackIfPlaying();
+    setTracks(nextTracks);
+    setErrorMessage(null);
+    setStatusMessage(
+      `${formatTimeSec(range.startSec)}〜${formatTimeSec(range.endSec)} の境界で ${affected} トラックを分割しました。`
+    );
+  }, [
+    getValidSelectionRange,
+    tracks,
+    isTrackTargetedByRange,
+    pushUndoSnapshot,
+    stopPlaybackIfPlaying,
+  ]);
 
   // クイック配置: 順番につなぐ (直列連結)
   const handleChainSequentially = useCallback(() => {
     if (tracks.length === 0) return;
-    if (isPlaying) {
-      playerRef.current?.stop();
-      setIsPlaying(false);
-    }
+    pushUndoSnapshot();
+    stopPlaybackIfPlaying();
     let cursor = 0;
     setTracks((prev) =>
       prev.map((t) => {
@@ -323,29 +684,27 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
       })
     );
     setStatusMessage('全トラックを順番に直列連結しました。');
-  }, [tracks.length, isPlaying]);
+  }, [tracks.length, pushUndoSnapshot, stopPlaybackIfPlaying]);
 
   // クイック配置: すべて 0 秒に揃える (重ね合わせ)
   const handleAlignStart = useCallback(() => {
     if (tracks.length === 0) return;
-    if (isPlaying) {
-      playerRef.current?.stop();
-      setIsPlaying(false);
-    }
+    pushUndoSnapshot();
+    stopPlaybackIfPlaying();
     setTracks((prev) => prev.map((t) => ({ ...t, offsetSec: 0 })));
     setStatusMessage('全トラックの開始位置を 0.0 秒に揃えました。');
-  }, [tracks.length, isPlaying]);
+  }, [tracks.length, pushUndoSnapshot, stopPlaybackIfPlaying]);
 
   // タイムライン全体フィットズーム
   const handleFitZoom = useCallback(() => {
     const scroller = timelineScrollRef.current;
     if (!scroller || totalDurationSec <= 0) return;
-    const availableWidth = Math.max(400, scroller.clientWidth - 280);
+    const availableWidth = Math.max(400, scroller.clientWidth - 290);
     const ideal = Math.floor(availableWidth / Math.max(5, totalDurationSec + 2));
     setPixelsPerSec(Math.max(10, Math.min(160, ideal)));
   }, [totalDurationSec]);
 
-  // ミックス書き出し (MP3 / WAV)
+  // ミックス書き出し (MP3 / WAV) — 全体マスターフェードと各トラック湾曲線フェードを完全適用
   const handleExport = useCallback(
     async (format: 'mp3' | 'wav') => {
       if (tracks.length === 0) return;
@@ -359,6 +718,7 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
         const mixedBuffer = await mixTracksOffline(tracks, {
           normalize: normalizeOutput,
           sampleRate: 44100,
+          masterFade,
         });
         setExportProgress(35);
 
@@ -386,7 +746,7 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
         setExportProgress(0);
       }
     },
-    [tracks, normalizeOutput, exportBaseName]
+    [tracks, normalizeOutput, exportBaseName, masterFade]
   );
 
   // モーダル全体のファイルドラッグ＆ドロップ
@@ -398,6 +758,32 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
       handleAddAudioFiles(e.dataTransfer.files);
     }
   };
+
+  // ルーラー上の全体フェードイン・アウトSVGパス
+  const masterFadeInPx = safeMasterFades.safeFadeIn * pixelsPerSec;
+  const masterFadeOutPx = safeMasterFades.safeFadeOut * pixelsPerSec;
+  const masterFadeInPaths =
+    masterFadeInPx > 2
+      ? buildFadeSvgPaths(
+          masterFadeInPx,
+          28,
+          'in',
+          masterFade.fadeInCurve,
+          masterFade.fadeInCurveStrength,
+          20
+        )
+      : null;
+  const masterFadeOutPaths =
+    masterFadeOutPx > 2
+      ? buildFadeSvgPaths(
+          masterFadeOutPx,
+          28,
+          'out',
+          masterFade.fadeOutCurve,
+          masterFade.fadeOutCurveStrength,
+          20
+        )
+      : null;
 
   if (!isOpen) return null;
 
@@ -423,7 +809,7 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
       >
         {/* ヘッダー */}
         <div
-          className="flex items-center justify-between px-6 py-3.5 border-b border-slate-200 bg-white shrink-0"
+          className="flex items-center justify-between px-6 py-3 border-b border-slate-200 bg-white shrink-0"
           style={{ backgroundColor: '#ffffff' }}
         >
           <div className="flex items-center gap-2.5">
@@ -432,10 +818,10 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
             </div>
             <div>
               <h2 className="text-base font-bold text-slate-900">
-                オーディオミキサー（複数トラック音声合成）
+                オーディオミキサー（複数トラック音声合成・編集）
               </h2>
               <p className="text-xs text-slate-600 font-medium mt-0.5">
-                MP3 / WAV などの音声ファイルと現在の MML 曲を波形でタイミング調整して合成・書き出し
+                トラック別／全体の湾曲線フェード・範囲カット・範囲音量調整・トラック分割を行って合成書き出し
               </p>
             </div>
           </div>
@@ -450,9 +836,9 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
           </button>
         </div>
 
-        {/* ツールバー: トラック追加・MML取り込み・クイック配置 */}
+        {/* ツールバー: トラック追加・MML取り込み・配置補助・全体フェード・Undo */}
         <div
-          className="px-6 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0"
+          className="px-6 py-2.5 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0"
           style={{ backgroundColor: '#f8fafc' }}
         >
           <div className="flex flex-wrap items-center gap-2">
@@ -481,7 +867,7 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
               ) : (
                 <Upload className="w-3.5 h-3.5" />
               )}
-              <span>音声ファイルを追加 (MP3/WAV等)</span>
+              <span>音声ファイルを追加</span>
             </button>
 
             {/* 現在の MML 曲を取り込む */}
@@ -505,53 +891,149 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
               )}
             </button>
 
+            {/* 全体フェード設定トグル */}
+            <button
+              type="button"
+              onClick={() => setShowMasterFadePanel((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-bold rounded-lg border transition-colors cursor-pointer ${
+                showMasterFadePanel
+                  ? 'bg-violet-600 text-white border-violet-700'
+                  : hasMasterFade
+                  ? 'bg-violet-50 text-violet-800 border-violet-300 hover:bg-violet-100'
+                  : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-100'
+              }`}
+              title="合成後の全体（マスター）にかかるフェードイン・フェードアウトの秒数と湾曲線を設定"
+            >
+              <TrendingUp className="w-3.5 h-3.5" />
+              <span>
+                全体フェード
+                {hasMasterFade
+                  ? ` (IN:${masterFade.fadeInSec.toFixed(1)}s / OUT:${masterFade.fadeOutSec.toFixed(1)}s)`
+                  : ''}
+              </span>
+              {showMasterFadePanel ? (
+                <ChevronUp className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
+              )}
+            </button>
+
             {/* 配置補助ボタン */}
             {tracks.length >= 2 && (
               <div className="flex items-center gap-1.5 pl-2 border-l border-slate-300">
                 <button
                   type="button"
                   onClick={handleAlignStart}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-lg transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-lg transition-colors cursor-pointer"
                   title="全トラックの開始位置を0秒に揃えて重ね合わせます"
                 >
                   <AlignStartVertical className="w-3.5 h-3.5 text-slate-600" />
-                  <span>先頭に揃える</span>
+                  <span>先頭揃え</span>
                 </button>
                 <button
                   type="button"
                   onClick={handleChainSequentially}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-lg transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-lg transition-colors cursor-pointer"
                   title="全トラックを順番に繋げて直列配置します"
                 >
                   <Link2 className="w-3.5 h-3.5 text-slate-600" />
-                  <span>順番に連結</span>
+                  <span>順番連結</span>
                 </button>
               </div>
             )}
           </div>
 
-          {tracks.length > 0 && (
+          <div className="flex items-center gap-2">
+            {/* 元に戻す (Undo) */}
             <button
               type="button"
-              onClick={() => {
-                if (window.confirm('すべてのトラックをクリアしますか？')) {
-                  handleStop();
-                  setTracks([]);
-                  setStatusMessage(null);
-                  setErrorMessage(null);
-                }
-              }}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-rose-700 bg-white hover:bg-rose-50 border border-rose-200 rounded-lg transition-colors cursor-pointer"
+              onClick={handleUndo}
+              disabled={undoStack.length === 0}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-lg transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              title="直前の編集（カット・音量調整・分割・削除など）を元に戻す (Ctrl+Z)"
             >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>全クリア</span>
+              <Undo2 className="w-3.5 h-3.5" />
+              <span>元に戻す{undoStack.length > 0 ? ` (${undoStack.length})` : ''}</span>
             </button>
-          )}
+
+            {tracks.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (window.confirm('すべてのトラックをクリアしますか？')) {
+                    pushUndoSnapshot();
+                    handleStop();
+                    setTracks([]);
+                    setSelectionRange(null);
+                    setStatusMessage(null);
+                    setErrorMessage(null);
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-rose-700 bg-white hover:bg-rose-50 border border-rose-200 rounded-lg transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>全クリア</span>
+              </button>
+            )}
+          </div>
         </div>
 
-        {/* トランスポート & ズームバー */}
+        {/* 全体（マスター）フェード設定パネル（展開時） */}
+        {showMasterFadePanel && (
+          <div
+            className="px-6 py-2.5 border-b border-violet-200 bg-violet-50 flex flex-wrap items-center justify-between gap-2 shrink-0"
+            style={{ backgroundColor: '#f5f3ff' }}
+          >
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="text-xs font-bold text-violet-900">
+                全体（マスター）フェード設定:
+              </span>
+              <FadeCurveControl
+                label="全体フェードイン"
+                direction="in"
+                sec={masterFade.fadeInSec}
+                maxSec={Math.max(10, totalDurationSec)}
+                curve={masterFade.fadeInCurve}
+                strength={masterFade.fadeInCurveStrength}
+                accentColor="#7c3aed"
+                onChangeSec={(fadeInSec) => handleUpdateMasterFade({ fadeInSec })}
+                onChangeCurve={(fadeInCurve) => handleUpdateMasterFade({ fadeInCurve })}
+                onChangeStrength={(fadeInCurveStrength) =>
+                  handleUpdateMasterFade({ fadeInCurveStrength })
+                }
+              />
+              <FadeCurveControl
+                label="全体フェードアウト"
+                direction="out"
+                sec={masterFade.fadeOutSec}
+                maxSec={Math.max(10, totalDurationSec)}
+                curve={masterFade.fadeOutCurve}
+                strength={masterFade.fadeOutCurveStrength}
+                accentColor="#7c3aed"
+                onChangeSec={(fadeOutSec) => handleUpdateMasterFade({ fadeOutSec })}
+                onChangeCurve={(fadeOutCurve) => handleUpdateMasterFade({ fadeOutCurve })}
+                onChangeStrength={(fadeOutCurveStrength) =>
+                  handleUpdateMasterFade({ fadeOutCurveStrength })
+                }
+              />
+            </div>
+
+            {hasMasterFade && (
+              <button
+                type="button"
+                onClick={() => handleUpdateMasterFade({ ...DEFAULT_MASTER_FADE })}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-violet-800 bg-white hover:bg-violet-100 border border-violet-300 rounded-lg cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>リセット</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* トランスポート & 編集ツール切替 & ズームバー */}
         <div
-          className="px-6 py-2.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-3 shrink-0"
+          className="px-6 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2.5 shrink-0"
           style={{ backgroundColor: '#ffffff' }}
         >
           {/* 再生操作 */}
@@ -575,7 +1057,7 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
               ) : (
                 <>
                   <Play className="w-3.5 h-3.5" />
-                  <span>合成プレビュー再生</span>
+                  <span>プレビュー再生</span>
                 </>
               )}
             </button>
@@ -591,19 +1073,72 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
               <span>停止</span>
             </button>
 
-            <div className="px-3 py-1 bg-slate-100 border border-slate-200 rounded-lg font-mono text-xs font-bold text-slate-900">
+            <div className="px-2.5 py-1 bg-slate-100 border border-slate-200 rounded-lg font-mono text-xs font-bold text-slate-900">
               {formatTimeSec(currentTimeSec)}
               <span className="text-slate-400 mx-1">/</span>
               <span className="text-slate-600">{formatTimeSec(totalDurationSec)}</span>
             </div>
-
-            <span className="text-xs text-slate-600 font-medium hidden md:inline">
-              ({tracks.length} トラック)
-            </span>
           </div>
 
+          {/* 操作モード切替 & 分割アクション */}
+          {tracks.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="inline-flex rounded-lg border border-slate-300 overflow-hidden bg-slate-100 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setToolMode('move')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-bold rounded-md transition-colors cursor-pointer ${
+                    toolMode === 'move'
+                      ? 'bg-blue-600 text-white shadow-2xs'
+                      : 'text-slate-700 hover:bg-slate-200'
+                  }`}
+                  title="波形クリップの移動・両端トリミングを行います"
+                >
+                  <MousePointer2 className="w-3.5 h-3.5" />
+                  <span>移動/トリム</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setToolMode('range')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-bold rounded-md transition-colors cursor-pointer ${
+                    toolMode === 'range'
+                      ? 'bg-blue-600 text-white shadow-2xs'
+                      : 'text-slate-700 hover:bg-slate-200'
+                  }`}
+                  title="タイムライン上をドラッグして範囲選択し、カットや音量変更・範囲分割を行います"
+                >
+                  <Sliders className="w-3.5 h-3.5" />
+                  <span>範囲選択</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                disabled={!selectedTrack}
+                onClick={() => selectedTrack && handleSplitTrackAtPlayhead(selectedTrack.id)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-lg transition-colors cursor-pointer disabled:opacity-40"
+                title="選択中トラックを現在の再生ヘッド（赤い線）の位置で2つに分割します"
+              >
+                <Scissors className="w-3.5 h-3.5" />
+                <span>選択トラック分割</span>
+              </button>
+
+              {tracks.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={handleSplitAllAtPlayhead}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-lg transition-colors cursor-pointer"
+                  title="全トラックを一括で現在の再生ヘッド位置で分割します"
+                >
+                  <Scissors className="w-3.5 h-3.5 text-slate-600" />
+                  <span>全トラック分割</span>
+                </button>
+              )}
+            </div>
+          )}
+
           {/* ズーム & ノーマライズ */}
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
             <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-800 cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -611,25 +1146,25 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
                 onChange={(e) => setNormalizeOutput(e.target.checked)}
                 className="accent-blue-600 w-3.5 h-3.5 cursor-pointer"
               />
-              <span>音割れ防止（自動ノーマライズ）</span>
+              <span>音割れ防止</span>
             </label>
 
-            <div className="flex items-center gap-1 pl-3 border-l border-slate-200">
+            <div className="flex items-center gap-1 pl-2.5 border-l border-slate-200">
               <button
                 type="button"
                 onClick={() => setPixelsPerSec((p) => Math.max(10, Math.round(p * 0.75)))}
-                className="p-1.5 text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-md cursor-pointer"
+                className="p-1 text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-md cursor-pointer"
                 title="タイムライン縮小"
               >
                 <ZoomOut className="w-3.5 h-3.5" />
               </button>
-              <span className="text-[11px] font-mono font-semibold text-slate-700 w-14 text-center">
+              <span className="text-[11px] font-mono font-semibold text-slate-700 w-12 text-center">
                 {pixelsPerSec}px/s
               </span>
               <button
                 type="button"
                 onClick={() => setPixelsPerSec((p) => Math.min(200, Math.round(p * 1.3)))}
-                className="p-1.5 text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-md cursor-pointer"
+                className="p-1 text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-md cursor-pointer"
                 title="タイムライン拡大"
               >
                 <ZoomIn className="w-3.5 h-3.5" />
@@ -638,7 +1173,7 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
                 type="button"
                 onClick={handleFitZoom}
                 disabled={tracks.length === 0}
-                className="p-1.5 text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-md cursor-pointer disabled:opacity-40"
+                className="p-1 text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-md cursor-pointer disabled:opacity-40"
                 title="全体が収まるように自動ズーム"
               >
                 <Maximize2 className="w-3.5 h-3.5" />
@@ -647,11 +1182,215 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
           </div>
         </div>
 
+        {/* 範囲編集パネル（範囲選択モード中または範囲が存在するとき表示） */}
+        {tracks.length > 0 && (toolMode === 'range' || selectionRange !== null) && (
+          <div
+            className="px-6 py-2.5 border-b border-blue-200 bg-blue-50 flex flex-wrap items-center justify-between gap-2.5 shrink-0"
+            style={{ backgroundColor: '#eff6ff' }}
+          >
+            {/* 範囲指定 & 対象切替 */}
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-bold text-blue-900">範囲編集:</span>
+
+              {/* 対象切替 */}
+              <div className="inline-flex rounded-md border border-blue-300 overflow-hidden bg-white">
+                <button
+                  type="button"
+                  onClick={() => setRangeTargetScope('selected')}
+                  className={`px-2 py-1 text-[11px] font-bold transition-colors cursor-pointer ${
+                    rangeTargetScope === 'selected'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                  title="選択中トラックのみ範囲編集を適用"
+                >
+                  選択トラック
+                  {selectedTrack ? ` (${selectedTrack.name.slice(0, 10)})` : ''}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRangeTargetScope('all')}
+                  className={`px-2 py-1 text-[11px] font-bold transition-colors cursor-pointer ${
+                    rangeTargetScope === 'all'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                  title="全トラック（全体）に範囲編集を一括適用"
+                >
+                  全トラック
+                </button>
+              </div>
+
+              {/* 開始・終了秒入力 */}
+              <div className="flex items-center gap-1 bg-white px-2 py-1 rounded-md border border-blue-200">
+                <span className="text-[11px] font-semibold text-slate-600">開始</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={0.1}
+                  value={selectionRange ? Number(selectionRange.startSec.toFixed(2)) : 0}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isNaN(v)) return;
+                    const startSec = Math.max(0, Math.round(v * 100) / 100);
+                    const endSec = Math.max(
+                      startSec + 0.1,
+                      selectionRange?.endSec ?? startSec + 1
+                    );
+                    setSelectionRange({ startSec, endSec });
+                  }}
+                  className="w-14 px-1 py-0.5 text-[11px] font-mono text-slate-900 bg-slate-50 border border-slate-300 rounded text-right"
+                />
+                <span className="text-[11px] text-slate-500">〜</span>
+                <span className="text-[11px] font-semibold text-slate-600">終了</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={0.1}
+                  value={selectionRange ? Number(selectionRange.endSec.toFixed(2)) : 0}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isNaN(v)) return;
+                    const endSec = Math.max(0.05, Math.round(v * 100) / 100);
+                    const startSec = Math.min(selectionRange?.startSec ?? 0, Math.max(0, endSec - 0.05));
+                    setSelectionRange({ startSec, endSec });
+                  }}
+                  className="w-14 px-1 py-0.5 text-[11px] font-mono text-slate-900 bg-slate-50 border border-slate-300 rounded text-right"
+                />
+                <span className="text-[11px] text-slate-500">秒</span>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const startSec = Math.round(currentTimeSec * 100) / 100;
+                    const endSec = Math.max(
+                      startSec + 0.5,
+                      selectionRange?.endSec ?? Math.min(totalDurationSec, startSec + 2)
+                    );
+                    setSelectionRange({ startSec, endSec: Math.round(endSec * 100) / 100 });
+                  }}
+                  className="ml-1 px-1.5 py-0.5 text-[10px] font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 rounded cursor-pointer"
+                  title="現在の再生位置を範囲の開始に設定"
+                >
+                  現在→始
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const endSec = Math.max(0.1, Math.round(currentTimeSec * 100) / 100);
+                    const startSec = Math.min(selectionRange?.startSec ?? 0, Math.max(0, endSec - 0.1));
+                    setSelectionRange({ startSec: Math.round(startSec * 100) / 100, endSec });
+                  }}
+                  className="px-1.5 py-0.5 text-[10px] font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 rounded cursor-pointer"
+                  title="現在の再生位置を範囲の終了に設定"
+                >
+                  現在→終
+                </button>
+                {selectionRange && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectionRange(null)}
+                    className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    title="選択範囲を解除"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* 範囲アクションボタン群 */}
+            <div className="flex flex-wrap items-center gap-2">
+              {/* 範囲の音量変更（上げる / 下げる） */}
+              <div className="flex items-center gap-1.5 bg-white px-2 py-1 rounded-lg border border-blue-200">
+                <Volume2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                <input
+                  type="range"
+                  min={10}
+                  max={300}
+                  step={5}
+                  value={rangeGainPercent}
+                  onChange={(e) => setRangeGainPercent(parseInt(e.target.value, 10))}
+                  className="w-20 h-1.5 accent-blue-600 cursor-pointer"
+                  title="範囲の音量倍率（100%より大きくすると音量を上げる）"
+                />
+                <span className="text-[11px] font-mono font-bold text-slate-800 w-10 text-right">
+                  {rangeGainPercent}%
+                </span>
+                <div className="flex items-center gap-0.5">
+                  {[50, 150, 200].map((pct) => (
+                    <button
+                      key={pct}
+                      type="button"
+                      onClick={() => setRangeGainPercent(pct)}
+                      className={`px-1 py-0.5 text-[10px] font-bold rounded border cursor-pointer ${
+                        rangeGainPercent === pct
+                          ? 'bg-blue-100 text-blue-800 border-blue-400'
+                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      {pct}%
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleApplyRangeGain}
+                  disabled={!selectionRange}
+                  className="px-2 py-0.5 text-[11px] font-bold bg-blue-600 hover:bg-blue-700 text-white rounded cursor-pointer disabled:opacity-40"
+                  title="指定範囲の音量をこの倍率に変更します（上げる・下げる）"
+                >
+                  音量適用
+                </button>
+              </div>
+
+              {/* 無音カット */}
+              <button
+                type="button"
+                onClick={handleSilenceRange}
+                disabled={!selectionRange}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold bg-amber-500 hover:bg-amber-600 text-white rounded-lg transition-colors cursor-pointer disabled:opacity-40"
+                title="指定範囲の音を消音（無音化）します。曲のタイミングは維持されます"
+              >
+                <VolumeX className="w-3.5 h-3.5" />
+                <span>無音カット</span>
+              </button>
+
+              {/* 削除して詰める（リップルカット） */}
+              <button
+                type="button"
+                onClick={handleRippleCutRange}
+                disabled={!selectionRange}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-lg transition-colors cursor-pointer disabled:opacity-40"
+                title="指定範囲を切り取って削除し、後ろの音声を前に詰めます"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>切り取って詰める</span>
+              </button>
+
+              {/* 範囲で分割 */}
+              <button
+                type="button"
+                onClick={handleSplitByRange}
+                disabled={!selectionRange}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg transition-colors cursor-pointer disabled:opacity-40"
+                title="指定範囲の開始・終了の境界でトラックを独立した複数トラックに分割します"
+              >
+                <Scissors className="w-3.5 h-3.5" />
+                <span>範囲で分割</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* 通知メッセージ領域 */}
         {(statusMessage || errorMessage) && (
-          <div className="px-6 pt-3 pb-1 space-y-2 shrink-0 bg-white" style={{ backgroundColor: '#ffffff' }}>
+          <div
+            className="px-6 pt-2.5 pb-1 space-y-1.5 shrink-0 bg-white"
+            style={{ backgroundColor: '#ffffff' }}
+          >
             {statusMessage && (
-              <div className="px-3 py-2 bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs rounded-lg flex items-center justify-between gap-2 font-medium">
+              <div className="px-3 py-1.5 bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs rounded-lg flex items-center justify-between gap-2 font-medium">
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                   <span>{statusMessage}</span>
@@ -666,7 +1405,7 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
               </div>
             )}
             {errorMessage && (
-              <div className="px-3 py-2 bg-rose-50 border border-rose-300 text-rose-900 text-xs rounded-lg flex items-center justify-between gap-2 font-medium">
+              <div className="px-3 py-1.5 bg-rose-50 border border-rose-300 text-rose-900 text-xs rounded-lg flex items-center justify-between gap-2 font-medium">
                 <div className="flex items-center gap-2">
                   <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
                   <span>{errorMessage}</span>
@@ -686,7 +1425,7 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
         {/* メインエリア: タイムラインまたは空状態のドロップゾーン */}
         <div
           ref={timelineScrollRef}
-          className="flex-1 overflow-auto min-h-[280px] max-h-[55vh] bg-white relative"
+          className="flex-1 overflow-auto min-h-[240px] bg-white relative"
           style={{ backgroundColor: '#ffffff' }}
         >
           {tracks.length === 0 ? (
@@ -713,9 +1452,9 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
               <div className="mt-4 max-w-2xl w-full p-3 bg-blue-50 border border-blue-200 rounded-xl flex items-start gap-2 text-xs text-blue-900">
                 <Info className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
                 <div className="leading-relaxed">
-                  <strong>使い方ヒント：</strong>
-                  波形クリップを<strong>左右にドラッグ</strong>すると再生タイミングを自由にずらせます（他トラックの端に自動吸着、Shiftキーで自由配置）。
-                  クリップの<strong>左右の端をドラッグ</strong>すると前後をトリミングでき、各トラックの「詳細」からフェードイン／フェードアウトや左右パンも調整できます。
+                  <strong>できること：</strong>
+                  各トラックの「フェード/詳細」または上部の「全体フェード」から<strong>秒数と湾曲線（直線・指数・対数・S字）</strong>を指定できます。
+                  さらに「範囲選択」モードで指定区間の<strong>音量アップ／無音カット／切り取り詰め</strong>ができ、ハサミボタンで<strong>再生位置・選択範囲でのトラック分割</strong>も行えます。
                 </div>
               </div>
             </div>
@@ -727,14 +1466,16 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
                 style={{ backgroundColor: '#f1f5f9' }}
               >
                 <div
-                  className="sticky left-0 z-30 w-[268px] shrink-0 px-3 py-1.5 border-r border-slate-300 bg-slate-100 flex items-center justify-between text-[11px] font-bold text-slate-700"
+                  className="sticky left-0 z-30 w-[280px] shrink-0 px-3 py-1.5 border-r border-slate-300 bg-slate-100 flex items-center justify-between text-[11px] font-bold text-slate-700"
                   style={{ backgroundColor: '#f1f5f9' }}
                 >
-                  <span>トラック一覧</span>
-                  <span className="text-[10px] font-normal text-slate-500">ドラッグで位置調整</span>
+                  <span>トラック一覧 ({tracks.length})</span>
+                  <span className="text-[10px] font-normal text-slate-500">
+                    {toolMode === 'range' ? 'ドラッグで範囲選択' : 'ドラッグで位置調整'}
+                  </span>
                 </div>
 
-                {/* 目盛り本体 (クリックでシーク) */}
+                {/* 目盛り本体 (クリックでシーク + 全体フェード可視化) */}
                 <div
                   className="relative h-7 shrink-0 cursor-pointer bg-slate-100"
                   style={{ width: `${timelineWidthPx}px`, backgroundColor: '#f1f5f9' }}
@@ -745,6 +1486,60 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
                   }}
                   title="クリックした位置へ再生ヘッドを移動"
                 >
+                  {/* 全体フェードイン区間インジケーター */}
+                  {masterFadeInPaths && (
+                    <svg
+                      className="absolute top-0 left-0 h-full pointer-events-none"
+                      width={masterFadeInPx}
+                      height="28"
+                      viewBox={`0 0 ${masterFadeInPx} 28`}
+                      preserveAspectRatio="none"
+                    >
+                      <path d={masterFadeInPaths.shadePath} fill="#7c3aed" fillOpacity="0.18" />
+                      <path
+                        d={masterFadeInPaths.linePath}
+                        fill="none"
+                        stroke="#7c3aed"
+                        strokeWidth="1.5"
+                      />
+                    </svg>
+                  )}
+
+                  {/* 全体フェードアウト区間インジケーター */}
+                  {masterFadeOutPaths && totalDurationSec > 0 && (
+                    <svg
+                      className="absolute top-0 h-full pointer-events-none"
+                      style={{
+                        left: `${Math.max(0, (totalDurationSec - safeMasterFades.safeFadeOut) * pixelsPerSec)}px`,
+                      }}
+                      width={masterFadeOutPx}
+                      height="28"
+                      viewBox={`0 0 ${masterFadeOutPx} 28`}
+                      preserveAspectRatio="none"
+                    >
+                      <path d={masterFadeOutPaths.shadePath} fill="#7c3aed" fillOpacity="0.18" />
+                      <path
+                        d={masterFadeOutPaths.linePath}
+                        fill="none"
+                        stroke="#7c3aed"
+                        strokeWidth="1.5"
+                      />
+                    </svg>
+                  )}
+
+                  {/* 選択範囲のルーラー上部ハイライト */}
+                  {selectionRange && selectionRange.endSec > selectionRange.startSec && (
+                    <div
+                      className="absolute top-0 bottom-0 pointer-events-none"
+                      style={{
+                        left: `${selectionRange.startSec * pixelsPerSec}px`,
+                        width: `${Math.max(4, (selectionRange.endSec - selectionRange.startSec) * pixelsPerSec)}px`,
+                        backgroundColor: 'rgba(37, 99, 235, 0.25)',
+                        borderBottom: '2px solid #2563eb',
+                      }}
+                    />
+                  )}
+
                   {rulerTicks.map((sec) => (
                     <div
                       key={sec}
@@ -781,14 +1576,21 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
                     track={track}
                     index={idx}
                     isAudible={isTrackAudible(track, tracks)}
+                    isSelected={selectedTrack?.id === track.id}
+                    isRangeTarget={isTrackTargetedByRange(track.id)}
+                    toolMode={toolMode}
+                    selectionRange={selectionRange}
                     pixelsPerSec={pixelsPerSec}
                     timelineWidthPx={timelineWidthPx}
                     currentTimeSec={currentTimeSec}
                     snapPointsSec={snapPoints}
+                    onSelect={setSelectedTrackId}
                     onChange={handleUpdateTrack}
                     onDuplicate={handleDuplicateTrack}
                     onDelete={handleDeleteTrack}
+                    onSplitAtPlayhead={handleSplitTrackAtPlayhead}
                     onSeek={handleSeek}
+                    onChangeSelectionRange={setSelectionRange}
                   />
                 );
               })}
@@ -805,7 +1607,7 @@ export const AudioMixerModal: React.FC<AudioMixerModalProps> = ({
 
         {/* フッター: 出力ファイル名 & WAV / MP3 書き出し & 閉じる */}
         <div
-          className="px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 shrink-0"
+          className="px-6 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 shrink-0"
           style={{ backgroundColor: '#f8fafc' }}
         >
           <div className="flex flex-wrap items-center gap-2">
